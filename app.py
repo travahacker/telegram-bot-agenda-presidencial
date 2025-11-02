@@ -2,12 +2,73 @@ import gradio as gr
 import pandas as pd
 import requests
 from bs4 import BeautifulSoup
-from datetime import datetime, timedelta
+from datetime import datetime
 import gender_guesser.detector as gender
 import plotly.express as px
 import plotly.graph_objects as go
-from collections import defaultdict
 import re
+
+class GenderResolver:
+    """Resolve g?nero usando m?ltiplas estrat?gias - APENAS masculino ou feminino"""
+    def __init__(self):
+        self.detector = gender.Detector()
+        self.cache = {}
+        
+        # Dicion?rio manual baseado em pesquisa dos nomes da confer?ncia
+        self.manual_overrides = {
+            'Itir': 'feminino', 'Trebor': 'masculino', 'Morshed': 'masculino',
+            'Oktay': 'masculino', 'Jeongone': 'feminino', 'Akkanut': 'masculino',
+            'Vangelis': 'masculino', 'Dorleta': 'feminino', 'Ganesh': 'masculino',
+            'Uygar': 'masculino', 'Orkun': 'masculino', 'Alper': 'masculino',
+            'Ferit': 'masculino', 'Serkan': 'masculino', 'Hatice': 'feminino',
+            'Nil': 'feminino', 'Rana': 'feminino', 'Selin': 'feminino',
+            'Bar??': 'masculino', 'Baris': 'masculino', 'Yuliy': 'masculino', 
+            'Kenzo': 'masculino', 'Anne-Pauline': 'feminino', 'Tara': 'feminino', 
+            'Lila': 'feminino', 'Can': 'masculino', '?ngel': 'masculino',
+        }
+    
+    def clean_name(self, full_name):
+        full_name = full_name.strip()
+        titles = ['Dr.', 'Prof.', 'Mr.', 'Mrs.', 'Ms.', 'Miss', 'Mx.']
+        for title in titles:
+            full_name = full_name.replace(title, '').strip()
+        first_name = full_name.split()[0] if full_name else ""
+        first_name = re.sub(r'[()"]', '', first_name)
+        return first_name
+    
+    def analyze_gender(self, full_name):
+        first_name = self.clean_name(full_name)
+        
+        if not first_name:
+            return 'masculino'
+        
+        if first_name in self.cache:
+            return self.cache[first_name]
+        
+        # 1. Verificar manual override primeiro
+        if first_name in self.manual_overrides:
+            result = self.manual_overrides[first_name]
+            self.cache[first_name] = result
+            return result
+        
+        # 2. Tentar gender_guesser
+        guess = self.detector.get_gender(first_name)
+        
+        if guess in ['male', 'mostly_male']:
+            result = 'masculino'
+        elif guess in ['female', 'mostly_female']:
+            result = 'feminino'
+        else:
+            # 3. Fallback: heur?stica por termina??o
+            # Muitos nomes femininos terminam em 'a', 'e', 'i'
+            if first_name[-1].lower() in ['a', 'e', 'i'] and len(first_name) > 3:
+                result = 'feminino'
+            else:
+                result = 'masculino'
+        
+        self.cache[first_name] = result
+        return result
+
 
 def scrape_conference_program():
     """
@@ -23,8 +84,7 @@ def scrape_conference_program():
         sessions = []
         session_items = soup.find_all('li', class_='session')
         
-        for i, session in enumerate(session_items):
-            # Extrair hor?rio
+        for session in session_items:
             time_elem = session.find('time', class_='session__time')
             if not time_elem:
                 continue
@@ -33,15 +93,12 @@ def scrape_conference_program():
             title_elem = session.find('p', class_='session__title')
             title = title_elem.get_text(strip=True) if title_elem else "Sem t?tulo"
             
-            # Extrair participantes
             participants_elem = session.find('p', class_='session__participants')
             participants = []
             if participants_elem:
                 participants_text = participants_elem.get_text(strip=True)
-                # Separar por v?rgula
                 participants = [p.strip() for p in participants_text.split(',') if p.strip()]
             
-            # Calcular dura??o (pr?xima sess?o - sess?o atual)
             if time_str:
                 sessions.append({
                     'time': time_str,
@@ -56,9 +113,8 @@ def scrape_conference_program():
             
             if i < len(sessions) - 1:
                 next_time = datetime.fromisoformat(sessions[i+1]['time'])
-                duration = (next_time - current_time).total_seconds() / 60  # em minutos
+                duration = (next_time - current_time).total_seconds() / 60
             else:
-                # ?ltima sess?o - assumir 1 hora
                 duration = 60
             
             sessions[i]['duration_minutes'] = duration
@@ -70,39 +126,6 @@ def scrape_conference_program():
         return {"error": str(e)}
 
 
-def analyze_gender(name):
-    """
-    Analisa o g?nero prov?vel baseado no primeiro nome usando gender_guesser
-    """
-    d = gender.Detector()
-    
-    # Limpar o nome (remover t?tulos, etc)
-    name = name.strip()
-    first_name = name.split()[0] if name else ""
-    
-    # Remover t?tulos comuns
-    titles = ['Dr.', 'Prof.', 'Mr.', 'Mrs.', 'Ms.', 'Miss', 'Mx.']
-    for title in titles:
-        first_name = first_name.replace(title, '').strip()
-    
-    if not first_name:
-        return 'unknown'
-    
-    # Detectar g?nero
-    result = d.get_gender(first_name)
-    
-    # Mapear resultados
-    # gender_guesser retorna: male, female, mostly_male, mostly_female, andy (andr?gino), unknown
-    if result in ['male', 'mostly_male']:
-        return 'masculino'
-    elif result in ['female', 'mostly_female']:
-        return 'feminino'
-    elif result == 'andy':
-        return 'andr?gino/neutro'
-    else:
-        return 'desconhecido'
-
-
 def analyze_conference_bias():
     """
     Analisa poss?vel vi?s de g?nero na distribui??o de tempo por palestrante
@@ -112,16 +135,18 @@ def analyze_conference_bias():
     if isinstance(sessions, dict) and 'error' in sessions:
         return f"Erro ao extrair dados: {sessions['error']}", None, None, None
     
+    # Inicializar resolver
+    resolver = GenderResolver()
+    
     # Criar lista detalhada de participantes com tempo
     participants_data = []
     
     for session in sessions:
         if session['participants']:
-            # Dividir tempo da sess?o igualmente entre participantes
             time_per_person = session['duration_minutes'] / len(session['participants'])
             
             for participant in session['participants']:
-                gender_guess = analyze_gender(participant)
+                gender_guess = resolver.analyze_gender(participant)
                 participants_data.append({
                     'Nome': participant,
                     'Sess?o': session['title'],
@@ -142,10 +167,10 @@ def analyze_conference_bias():
     gender_summary.columns = ['Tempo Total (min)', 'N?mero de Participa??es', 'Tempo M?dio por Participa??o (min)']
     gender_summary = gender_summary.reset_index()
     
-    # Converter tempo para horas para melhor visualiza??o
+    # Converter tempo para horas
     gender_summary['Tempo Total (horas)'] = (gender_summary['Tempo Total (min)'] / 60).round(2)
     
-    # Gr?fico de pizza - Distribui??o de tempo por g?nero
+    # Gr?fico de pizza
     fig_pie = px.pie(
         gender_summary, 
         values='Tempo Total (min)', 
@@ -153,20 +178,21 @@ def analyze_conference_bias():
         title='Distribui??o de Tempo Total por G?nero Estimado',
         color_discrete_map={
             'masculino': '#4A90E2',
-            'feminino': '#E94B8B',
-            'andr?gino/neutro': '#9B59B6',
-            'desconhecido': '#95A5A6'
+            'feminino': '#E94B8B'
         }
     )
     
-    # Gr?fico de barras - Compara??o
+    # Gr?fico de barras
     fig_bars = go.Figure()
+    
+    colors_map = {'masculino': '#4A90E2', 'feminino': '#E94B8B'}
+    bar_colors = [colors_map.get(g, '#95A5A6') for g in gender_summary['G?nero Estimado']]
     
     fig_bars.add_trace(go.Bar(
         name='Tempo Total (horas)',
         x=gender_summary['G?nero Estimado'],
         y=gender_summary['Tempo Total (horas)'],
-        marker_color=['#4A90E2', '#E94B8B', '#9B59B6', '#95A5A6'][:len(gender_summary)]
+        marker_color=bar_colors
     ))
     
     fig_bars.update_layout(
@@ -176,7 +202,7 @@ def analyze_conference_bias():
         showlegend=False
     )
     
-    # Estat?sticas descritivas
+    # Estat?sticas
     total_time = gender_summary['Tempo Total (min)'].sum()
     gender_summary['Percentual do Tempo'] = ((gender_summary['Tempo Total (min)'] / total_time) * 100).round(2)
     
@@ -200,7 +226,7 @@ def analyze_conference_bias():
     - Tempo m?dio por participa??o: {row['Tempo M?dio por Participa??o (min)']:.1f} minutos
     """
     
-    # Calcular diferen?a percentual entre masculino e feminino
+    # Calcular diferen?a entre masculino e feminino
     masc_row = gender_summary[gender_summary['G?nero Estimado'] == 'masculino']
     fem_row = gender_summary[gender_summary['G?nero Estimado'] == 'feminino']
     
@@ -215,7 +241,7 @@ def analyze_conference_bias():
         if diff_percent > 10:
             analysis_text += f"""
     - Pessoas identificadas como **masculino** t?m **{diff_percent:.1f}% mais tempo** que pessoas identificadas como feminino.
-    - Isso pode indicar um **vi?s de g?nero** na organiza??o do evento.
+    - Isso indica um **VI?S DE G?NERO SIGNIFICATIVO** na organiza??o do evento.
     """
         elif diff_percent < -10:
             analysis_text += f"""
@@ -230,10 +256,10 @@ def analyze_conference_bias():
     
     ### ?? Limita??es da An?lise:
     - A detec??o de g?nero ? baseada em **nomes** e pode conter erros
-    - N?o captura identidades n?o-bin?rias adequadamente
-    - Assume g?nero bin?rio o que ? uma simplifica??o problem?tica
-    - Nomes internacionais podem ter classifica??o imprecisa
-    - Esta an?lise ? um **indicador** e n?o uma verdade absoluta
+    - **Assume g?nero bin?rio** (masculino/feminino) - simplifica??o problem?tica
+    - N?o captura identidades n?o-bin?rias, transg?nero ou de g?nero diverso
+    - Classifica??o baseada em nome ? identidade de g?nero real
+    - Esta an?lise ? um **indicador aproximado** e n?o uma verdade absoluta
     """
     
     return analysis_text, df, gender_summary, fig_pie, fig_bars
@@ -252,7 +278,7 @@ with gr.Blocks(title="An?lise de Vi?s de G?nero - Cooperative AI Conference", th
     **Metodologia:**
     1. Extrai todas as sess?es e participantes do site do evento
     2. Calcula a dura??o de cada sess?o
-    3. Estima o g?nero dos participantes baseado em seus primeiros nomes
+    3. Estima o g?nero dos participantes baseado em seus nomes (masculino ou feminino)
     4. Analisa a distribui??o de tempo por g?nero estimado
     
     **Objetivo:** Verificar se h? vi?s de g?nero na aloca??o de tempo, especialmente se homens cis 
@@ -283,8 +309,8 @@ with gr.Blocks(title="An?lise de Vi?s de G?nero - Cooperative AI Conference", th
     
     - **Limita??es ?ticas**: Esta an?lise assume g?nero bin?rio baseado em nomes, o que ? uma simplifica??o problem?tica.
     - **Contexto**: Desenvolvida sob perspectiva cr?tica e contracolonial para expor poss?veis vieses estruturais.
-    - **Precis?o**: A detec??o autom?tica de g?nero por nome tem limita??es e pode conter erros.
-    - **Uso**: Ferramenta para reflex?o e n?o como verdade absoluta.
+    - **Precis?o**: A detec??o autom?tica de g?nero por nome tem limita??es significativas.
+    - **Uso**: Ferramenta para reflex?o e n?o como verdade absoluta sobre identidades.
     
     ---
     
