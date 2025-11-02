@@ -1,2 +1,7 @@
-selenium==2.53.0
-telepot
+gradio>=4.0.0
+pandas>=2.0.0
+requests>=2.31.0
+beautifulsoup4>=4.12.0
+gender-guesser>=0.4.0
+plotly>=5.18.0
+lxml>=4.9.0
